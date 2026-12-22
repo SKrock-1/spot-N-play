@@ -45,6 +45,7 @@ import challengeRoutes from './routes/challengeRoutes.js';
 import playerChallengeRoutes from './routes/playerChallengeRoutes.js';
 import whatsappRoutes from './routes/whatsappRoutes.js';
 import subscriptionRoutes from './routes/subscriptionRoutes.js';
+import { handlePaymentWebhook } from './controllers/webhookController.js';
 
 dotenv.config();
 // connectDB called in startServer below
@@ -102,6 +103,15 @@ app.use(cors({
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
 }));
+
+// ── Payment webhooks (raw body, before JSON parsing) ─────────────
+// Gateway signatures cover the exact request bytes, so this route must get
+// the raw body. Registering it first keeps express.json() from consuming it.
+app.post(
+  '/api/payments/webhook/:provider',
+  express.raw({ type: '*/*', limit: '1mb' }),
+  handlePaymentWebhook
+);
 
 // ── Body parsing with size limits ────────────────────────────────
 app.use(express.json({ limit: '2mb' }));

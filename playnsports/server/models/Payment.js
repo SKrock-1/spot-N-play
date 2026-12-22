@@ -36,6 +36,11 @@ const paymentSchema = new mongoose.Schema(
     platformCommission: { type: Number, default: 0 },
     ownerPayout: { type: Number, default: 0 },
     advancePayment: {
+      // Provider that captured this leg ('razorpay', 'cashfree', 'zoho').
+      // Absent on legacy documents, which were all Razorpay.
+      provider: String,
+      providerOrderId: String,
+      providerPaymentId: String,
       razorpayOrderId: String,
       razorpayPaymentId: String,
       status: {
@@ -46,6 +51,9 @@ const paymentSchema = new mongoose.Schema(
       paidAt: Date,
     },
     finalPayment: {
+      provider: String,
+      providerOrderId: String,
+      providerPaymentId: String,
       razorpayOrderId: String,
       razorpayPaymentId: String,
       status: {
@@ -56,6 +64,8 @@ const paymentSchema = new mongoose.Schema(
       paidAt: Date,
     },
     refund: {
+      provider: String,
+      providerRefundId: String,
       razorpayRefundId: String,
       amount: Number,
       status: {

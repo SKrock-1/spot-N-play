@@ -1,5 +1,4 @@
 import asyncHandler from 'express-async-handler';
-import crypto from 'crypto';
 import Payment from '../models/Payment.js';
 import Booking from '../models/Booking.js';
 import Ground from '../models/Ground.js';
@@ -11,8 +10,9 @@ import { generateTicketId } from '../utils/ticket.js';
 import { sendEventTicketEmail } from '../utils/sendEmail.js';
 import { claimSlotCapacity, releaseSlotCapacity, priceForSlot, sportForSlot, sanitizeBookingForPlayer } from '../utils/bookingEngine.js';
 import { awardForPayment } from '../services/fitService.js';
-import { getRazorpay } from '../utils/razorpay.js';
-import { assertOrderMatches } from '../utils/orderGuard.js';
+import { payments, orderResponse } from '../utils/payments/index.js';
+import { confirmPayment } from '../utils/payments/confirm.js';
+import { redeemOrder } from '../utils/payments/redeem.js';
 
 // Mirrors the confirmed event ticket into the standalone Ticket collection
 // so the app can show a player's tickets without re-populating the whole
@@ -120,21 +120,24 @@ const createAdvanceOrder = asyncHandler(async (req, res) => {
     throw new Error('This slot does not have a price configured yet');
   }
 
-  const razorpay = getRazorpay();
-  const order = await razorpay.orders.create({
-    amount: advanceAmount * 100,
+  const order = await payments.createOrder({
+    amountPaise: Math.round(advanceAmount * 100),
     currency: 'INR',
     receipt: `adv_${Date.now()}`,
     notes: { groundId: ground._id.toString(), slotId, playerId: req.user._id.toString(), partySize, type: 'advance' },
+    customer: {
+      id: req.user._id.toString(),
+      name: req.user.name,
+      email: req.user.email,
+      phone: req.user.phone,
+    },
   });
 
   res.json({
-    orderId: order.id,
+    ...orderResponse(order),
     amount: advanceAmount,
     totalAmount,
     remainingAmount,
-    currency: 'INR',
-    keyId: process.env.RAZORPAY_KEY_ID,
     ground: { name: ground.name, address: ground.address },
     slot: { date: slot.date, startTime: slot.startTime, endTime: slot.endTime },
     sport: sportDoc.name,
@@ -147,18 +150,8 @@ const createAdvanceOrder = asyncHandler(async (req, res) => {
 });
 
 const verifyAdvancePayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature, slotId } = req.body;
+  const { slotId } = req.body;
   const partySize = clampParty(req.body.partySize);
-
-  const body = razorpayOrderId + '|' + razorpayPaymentId;
-  const expectedSignature = crypto
-    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-    .update(body)
-    .digest('hex');
-
-  if (expectedSignature !== razorpaySignature) {
-    res.status(400); throw new Error('Payment verification failed');
-  }
 
   const ground = await Ground.findById(req.params.id);
   if (!ground) { res.status(404); throw new Error('Ground not found'); }
@@ -168,28 +161,27 @@ const verifyAdvancePayment = asyncHandler(async (req, res) => {
   if (!sportDoc) { res.status(400); throw new Error('Sport configuration missing for this slot'); }
   const priceInfo = priceForSlot({ ground, sportDoc, slot, partySize });
 
-  // Bind this order to exactly this slot/amount/player before granting the
+  // Verify the browser callback (Razorpay signature when applicable), then
+  // bind this order to exactly this slot/amount/player before granting the
   // booking - a valid signature alone would let a paid cheap order be
   // replayed at verify time to claim an expensive slot.
-  try {
-    await assertOrderMatches({
-      razorpay: getRazorpay(),
-      orderId: razorpayOrderId,
-      expectedAmount: priceInfo.advanceAmount,
-      playerId: req.user._id,
-      kind: 'advance',
-      match: { groundId: String(ground._id), slotId: String(slotId) },
-    });
-  } catch (err) {
-    res.status(err.status || 400); throw err;
-  }
+  const confirmed = await confirmPayment({
+    body: req.body,
+    expectedAmount: priceInfo.advanceAmount,
+    playerId: req.user._id,
+    kind: 'advance',
+    match: { groundId: String(ground._id), slotId: String(slotId) },
+  });
+  const { orderId: paidOrderId, paymentId: paidPaymentId, provider } = confirmed;
+
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'advance' });
 
   // Atomic claim - payment signature + amount already bound above, so this
   // is the last check before we consider the spot(s) theirs.
   const claimed = await claimSlotCapacity({ groundId: req.params.id, slotId, userId: req.user._id, partySize });
 
   if (!claimed) {
-    // Payment already succeeded on Razorpay's side but the slot is gone -
+    // Payment already succeeded at the gateway but the slot is gone -
     // don't silently eat the money, surface it so the flow can refund.
     res.status(409);
     throw new Error('This slot was just filled by someone else. Your payment was captured - please contact support for a refund, or use "Cancel & Refund" once the booking briefly appears.');
@@ -230,7 +222,15 @@ const verifyAdvancePayment = asyncHandler(async (req, res) => {
     commissionPercent: claimedPriceInfo.commissionPercent,
     platformCommission: claimedPriceInfo.platformCommission,
     ownerPayout: claimedPriceInfo.ownerPayout,
-    advancePayment: { razorpayOrderId, razorpayPaymentId, status: 'paid', paidAt: new Date() },
+    advancePayment: {
+      provider,
+      providerOrderId: paidOrderId,
+      providerPaymentId: paidPaymentId,
+      razorpayOrderId: paidOrderId,
+      razorpayPaymentId: paidPaymentId,
+      status: 'paid',
+      paidAt: new Date(),
+    },
     finalPayment: { status: 'pending' },
     status: 'advance_paid',
   });
@@ -264,30 +264,23 @@ const createFinalOrder = asyncHandler(async (req, res) => {
   if (!booking) { res.status(404); throw new Error('Booking not found'); }
   if (booking.status !== 'advance_paid') { res.status(400); throw new Error('Final payment not due'); }
 
-  const razorpay = getRazorpay();
-  const order = await razorpay.orders.create({
-    amount: booking.remainingPrice * 100,
+  const order = await payments.createOrder({
+    amountPaise: Math.round(booking.remainingPrice * 100),
     currency: 'INR',
     receipt: `final_${Date.now()}`,
     notes: { bookingId: booking._id.toString(), playerId: req.user._id.toString(), type: 'final' },
+    customer: {
+      id: req.user._id.toString(),
+      name: req.user.name,
+      email: req.user.email,
+      phone: req.user.phone,
+    },
   });
 
-  res.json({ orderId: order.id, amount: booking.remainingPrice, currency: 'INR', keyId: process.env.RAZORPAY_KEY_ID, booking });
+  res.json({ ...orderResponse(order), amount: booking.remainingPrice, booking });
 });
 
 const verifyFinalPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-
-  const body = razorpayOrderId + '|' + razorpayPaymentId;
-  const expectedSignature = crypto
-    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-    .update(body)
-    .digest('hex');
-
-  if (expectedSignature !== razorpaySignature) {
-    res.status(400); throw new Error('Payment verification failed');
-  }
-
   const booking = await Booking.findById(req.params.id).populate('payment');
   if (!booking) { res.status(404); throw new Error('Booking not found'); }
   if (String(booking.player) !== String(req.user._id)) {
@@ -295,24 +288,28 @@ const verifyFinalPayment = asyncHandler(async (req, res) => {
   }
 
   // Bind the order to this exact booking + remaining amount + owner.
-  try {
-    await assertOrderMatches({
-      razorpay: getRazorpay(),
-      orderId: razorpayOrderId,
-      expectedAmount: booking.remainingPrice,
-      playerId: req.user._id,
-      kind: 'final',
-      match: { bookingId: String(booking._id) },
-    });
-  } catch (err) {
-    res.status(err.status || 400); throw err;
-  }
+  const confirmed = await confirmPayment({
+    body: req.body,
+    expectedAmount: booking.remainingPrice,
+    playerId: req.user._id,
+    kind: 'final',
+    match: { bookingId: String(booking._id) },
+  });
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'final' });
 
   booking.status = 'completed';
   await booking.save();
 
   const payment = await Payment.findById(booking.payment._id);
-  payment.finalPayment = { razorpayOrderId, razorpayPaymentId, status: 'paid', paidAt: new Date() };
+  payment.finalPayment = {
+    provider: confirmed.provider,
+    providerOrderId: confirmed.orderId,
+    providerPaymentId: confirmed.paymentId,
+    razorpayOrderId: confirmed.orderId,
+    razorpayPaymentId: confirmed.paymentId,
+    status: 'paid',
+    paidAt: new Date(),
+  };
   payment.status = 'completed';
   await payment.save();
 
@@ -339,12 +336,23 @@ const cancelAndRefund = asyncHandler(async (req, res) => {
   }
 
   const payment = await Payment.findById(booking.payment);
-  if (payment?.advancePayment?.razorpayPaymentId) {
-    const razorpay = getRazorpay();
-    const refund = await razorpay.payments.refund(payment.advancePayment.razorpayPaymentId, {
-      amount: payment.advanceAmount * 100,
+  if (payment?.advancePayment?.razorpayPaymentId || payment?.advancePayment?.providerOrderId) {
+    const refund = await payments.refund({
+      // Legacy documents have no provider stored; they were all Razorpay.
+      provider: payment.advancePayment?.provider || 'razorpay',
+      orderId: payment.advancePayment?.providerOrderId || payment.advancePayment?.razorpayOrderId,
+      paymentId: payment.advancePayment?.providerPaymentId || payment.advancePayment?.razorpayPaymentId,
+      amountPaise: Math.round(payment.advanceAmount * 100),
+      notes: { bookingId: String(booking._id), type: 'refund' },
     });
-    payment.refund = { razorpayRefundId: refund.id, amount: payment.advanceAmount, status: 'processed', processedAt: new Date() };
+    payment.refund = {
+      provider: refund.provider,
+      providerRefundId: refund.id,
+      razorpayRefundId: refund.id,
+      amount: payment.advanceAmount,
+      status: 'processed',
+      processedAt: new Date(),
+    };
     payment.status = 'refunded';
     await payment.save();
   }
@@ -363,12 +371,12 @@ const cancelAndRefund = asyncHandler(async (req, res) => {
 });
 
 const getMyPayments = asyncHandler(async (req, res) => {
-  const payments = await Payment.find({ player: req.user._id })
+  const paymentDocs = await Payment.find({ player: req.user._id })
     .populate('ground', 'name address sport venueType photos images')
     .populate('booking')
     .sort({ createdAt: -1 });
 
-  res.json(payments.map(sanitizePaymentForPlayer));
+  res.json(paymentDocs.map(sanitizePaymentForPlayer));
 });
 
 // ── Event Payments ──────────────────────────────────────────
@@ -405,58 +413,59 @@ const createEventOrder = asyncHandler(async (req, res) => {
     res.status(400); throw err;
   }
 
-  const razorpay = getRazorpay();
   let order;
   try {
-    order = await razorpay.orders.create({
-      amount: Math.round(Number(event.price) * 100),
+    order = await payments.createOrder({
+      amountPaise: Math.round(Number(event.price) * 100),
       currency: 'INR',
-      // Razorpay caps `receipt` at 40 characters — use the id's last 10
-      // chars instead of the full ObjectId, still unique enough paired
-      // with the timestamp.
+      // Providers cap receipt/reference length — use the id's last 10 chars
+      // instead of the full ObjectId, still unique enough paired with the
+      // timestamp.
       receipt: `evt_${event._id.toString().slice(-10)}_${Date.now()}`,
-      notes: { eventId: event._id.toString(), userId: req.user._id.toString(), type: 'event_join' },
+      notes: { eventId: event._id.toString(), userId: req.user._id.toString(), playerId: req.user._id.toString(), type: 'event_join' },
+      customer: {
+        id: req.user._id.toString(),
+        name: req.user.name,
+        email: req.user.email,
+        phone: req.user.phone,
+      },
     });
   } catch (err) {
-    const reason = err?.error?.description || err.message || 'Unknown Razorpay error';
-    res.status(err?.statusCode && err.statusCode < 500 ? 400 : 502);
+    const reason = err?.error?.description || err.message || 'Unknown payment error';
+    res.status((err?.statusCode || err?.status || 500) < 500 ? 400 : 502);
     throw new Error(`Could not create payment order: ${reason}`);
   }
 
   res.json({
-    orderId: order.id,
+    ...orderResponse(order),
     amount: event.price,
-    currency: 'INR',
-    keyId: process.env.RAZORPAY_KEY_ID,
     event: { _id: event._id, title: event.title },
   });
 });
 
 const verifyEventPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-
-  if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
-    res.status(400); throw new Error('Missing payment verification fields');
-  }
-
-  const body = `${razorpayOrderId}|${razorpayPaymentId}`;
-  const expectedSignature = crypto
-    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-    .update(body)
-    .digest('hex');
-
-  if (expectedSignature !== razorpaySignature) {
-    res.status(400); throw new Error('Payment verification failed — signature mismatch');
-  }
-
   const event = await Event.findById(req.params.id);
   if (!event) { res.status(404); throw new Error('Event not found'); }
+
+  // Signature where the provider signs the callback (Razorpay), then an
+  // authoritative fetch that binds the order to this event, amount, and user.
+  const confirmed = await confirmPayment({
+    body: req.body,
+    expectedAmount: event.price,
+    playerId: req.user._id,
+    kind: 'event_join',
+    match: { eventId: String(event._id) },
+  });
+  const paidOrderId = confirmed.orderId;
+  const paidPaymentId = confirmed.paymentId;
 
   // Idempotency: a retried verify call for a payment that already went
   // through should just hand back the existing ticket, not error or
   // double-book.
   const existing = event.participants.find(
-    (p) => p.user.toString() === req.user._id.toString() || p.razorpayPaymentId === razorpayPaymentId
+    (p) =>
+      p.user.toString() === req.user._id.toString() ||
+      (paidPaymentId && p.razorpayPaymentId === paidPaymentId)
   );
   if (existing) {
     return res.json({
@@ -472,14 +481,16 @@ const verifyEventPayment = asyncHandler(async (req, res) => {
     res.status(400); throw err;
   }
 
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'event_join' });
+
   const ticketId = generateTicketId();
 
   event.participants.push({
     user: req.user._id,
     paymentStatus: 'paid',
     amountPaid: event.price,
-    razorpayOrderId,
-    razorpayPaymentId,
+    razorpayOrderId: paidOrderId,
+    razorpayPaymentId: paidPaymentId,
     ticketId,
   });
   await event.save();

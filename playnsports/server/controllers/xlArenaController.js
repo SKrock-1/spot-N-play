@@ -1,10 +1,8 @@
 import asyncHandler from 'express-async-handler';
-import crypto from 'crypto';
 import Ground from '../models/Ground.js';
 import Booking from '../models/Booking.js';
 import Payment from '../models/Payment.js';
 import XlMembership from '../models/XlMembership.js';
-import { getRazorpay } from '../utils/razorpay.js';
 import { claimSlotCapacity, releaseSlotCapacity, splitAmount, sanitizeBookingForPlayer } from '../utils/bookingEngine.js';
 import { generateTicketId } from '../utils/ticket.js';
 import {
@@ -14,6 +12,9 @@ import {
   notifyArenaBookingRejected,
 } from '../services/notificationService.js';
 import { awardForPayment } from '../services/fitService.js';
+import { payments, orderResponse } from '../utils/payments/index.js';
+import { confirmPayment } from '../utils/payments/confirm.js';
+import { redeemOrder } from '../utils/payments/redeem.js';
 
 // Arena membership catalogue. Single plan for now (Jaideep: Single
 // Standard ₹990) — extend this array if XL adds more tiers later.
@@ -149,19 +150,24 @@ const createMembershipOrder = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error('Unknown membership plan');
   }
-const razorpay = getRazorpay();
-  const order = await razorpay.orders.create({
-    amount: plan.price * 100,
+  const order = await payments.createOrder({
+    amountPaise: Math.round(plan.price * 100),
     currency: 'INR',
     receipt: `xlmem_${Date.now()}`,
     notes: { groundId: ground._id.toString(), playerId: req.user._id.toString(), planName: plan.name, preferredHour, type: 'xl_membership' },
+    customer: {
+      id: req.user._id.toString(),
+      name: req.user.name,
+      email: req.user.email,
+      phone: req.user.phone,
+    },
   });
-  res.json({ orderId: order.id, amount: plan.price, currency: 'INR', keyId: process.env.RAZORPAY_KEY_ID, plan });
+  res.json({ ...orderResponse(order), amount: plan.price, plan });
 });
 
-// POST /api/xl/:groundId/membership/verify — HMAC check → 30-day pass
+// POST /api/xl/:groundId/membership/verify — signature + binding check → 30-day pass
 const verifyMembershipPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature, planName = 'Standard', preferredHour = '' } = req.body;
+  const { planName = 'Standard', preferredHour = '' } = req.body;
   const ground = await Ground.findById(req.params.groundId);
   if (!ground) {
     res.status(404);
@@ -173,15 +179,26 @@ const verifyMembershipPayment = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error('Unknown membership plan');
   }
-  const expected = crypto
-    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-    .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-    .digest('hex');
-  if (expected !== razorpaySignature) {
-    res.status(400);
-    throw new Error('Payment verification failed');
-  }
-const now = new Date();
+
+  // A membership order is bound to the venue, the plan, and (when the
+  // player picked one) their preferred session hour.
+  const confirmed = await confirmPayment({
+    body: req.body,
+    expectedAmount: plan.price,
+    playerId: req.user._id,
+    kind: 'xl_membership',
+    match: {
+      groundId: String(ground._id),
+      planName: plan.name,
+      ...(preferredHour ? { preferredHour: String(preferredHour) } : {}),
+    },
+  });
+  const razorpayOrderId = confirmed.orderId;
+  const razorpayPaymentId = confirmed.paymentId;
+
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'xl_membership' });
+
+  const now = new Date();
   const existing = await activeMembership(req.user._id, ground._id);
   // Renewals extend from the current expiry so members never lose days.
   const start = existing && existing.expiresAt > now ? existing.expiresAt : now;
@@ -191,7 +208,7 @@ const now = new Date();
     existing.expiresAt = expiresAt;
     existing.price = plan.price;
     existing.planName = plan.name;
-    existing.payment = { razorpayOrderId, razorpayPaymentId };
+    existing.payment = { provider: confirmed.provider, providerOrderId: razorpayOrderId, providerPaymentId: razorpayPaymentId, razorpayOrderId, razorpayPaymentId };
     await existing.save();
     if (plan.price > 0) {
       await awardForPayment({
@@ -212,7 +229,7 @@ const now = new Date();
     purchasedAt: now,
     expiresAt,
     status: 'active',
-    payment: { razorpayOrderId, razorpayPaymentId },
+    payment: { provider: confirmed.provider, providerOrderId: razorpayOrderId, providerPaymentId: razorpayPaymentId, razorpayOrderId, razorpayPaymentId },
   });
   if (plan.price > 0) {
     await awardForPayment({
@@ -233,10 +250,9 @@ const now = new Date();
 // in one go, paying Full now or a ₹500 Token now (rest at the arena).
 
 // ── Payment binding ────────────────────────────────────────────────────
-// Every verify path fetches the order back from Razorpay and checks the
+// Every verify path fetches the order back from the gateway and checks the
 // amount + identity fields against what we're about to grant. See
 // utils/orderGuard.js for why a signature alone isn't enough.
-import { assertOrderMatches } from '../utils/orderGuard.js';
 
 const TOKEN_AMOUNT = 500;
 const MAX_SLOTS_PER_ORDER = 6;
@@ -685,9 +701,8 @@ const createArenaOrder = asyncHandler(async (req, res) => {
     res.status(err.status || 500);
     throw err;
   }
-  const razorpay = getRazorpay();
-  const order = await razorpay.orders.create({
-    amount: ctx.payable * 100,
+  const order = await payments.createOrder({
+    amountPaise: Math.round(ctx.payable * 100),
     currency: 'INR',
     receipt: `xlarena_${Date.now()}`,
     notes: {
@@ -697,14 +712,18 @@ const createArenaOrder = asyncHandler(async (req, res) => {
       payMode: ctx.payMode,
       type: 'xl_arena',
     },
+    customer: {
+      id: req.user._id.toString(),
+      name: req.user.name,
+      email: req.user.email,
+      phone: req.user.phone,
+    },
   });
   res.json({
-    orderId: order.id,
+    ...orderResponse(order),
     amount: ctx.payable,
     total: ctx.total,
     remaining: ctx.remaining,
-    currency: 'INR',
-    keyId: process.env.RAZORPAY_KEY_ID,
     payMode: ctx.payMode,
     slots: ctx.slots.map((s) => ({ _id: s._id, date: s.date, startTime: s.startTime, endTime: s.endTime })),
   });
@@ -719,15 +738,6 @@ const createArenaOrder = asyncHandler(async (req, res) => {
 // fetches the order back from Razorpay and checks amount + identity
 
 const verifyArenaPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-  const expected = crypto
-    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-    .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-    .digest('hex');
-  if (expected !== razorpaySignature) {
-    res.status(400);
-    throw new Error('Payment verification failed');
-  }
   let ctx;
   try {
     ctx = await resolveArenaContext(req.params.groundId, req.body.slotIds, req.body.payMode || 'token');
@@ -741,9 +751,8 @@ const verifyArenaPayment = asyncHandler(async (req, res) => {
     .map((s) => String(s._id))
     .sort()
     .join(',');
-  await assertOrderMatches({
-    razorpay: getRazorpay(),
-    orderId: razorpayOrderId,
+  const confirmed = await confirmPayment({
+    body: req.body,
     expectedAmount: ctx.payable,
     playerId: req.user._id,
     kind: 'xl_arena',
@@ -753,6 +762,11 @@ const verifyArenaPayment = asyncHandler(async (req, res) => {
       payMode: ctx.payMode,
     },
   });
+  const razorpayOrderId = confirmed.orderId;
+  const razorpayPaymentId = confirmed.paymentId;
+  const provider = confirmed.provider;
+
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'xl_arena' });
 
   // Claim every slot; unwind on partial failure (payment already captured —
   // surface it exactly like the single-slot flow does).
@@ -825,7 +839,15 @@ const verifyArenaPayment = asyncHandler(async (req, res) => {
       commissionPercent: split.commissionPercent,
       platformCommission: Math.round(split.platformCommission * (slotTotal / ctx.total)),
       ownerPayout: slotTotal - Math.round(split.platformCommission * (slotTotal / ctx.total)),
-      advancePayment: { razorpayOrderId, razorpayPaymentId, status: 'paid', paidAt: new Date() },
+      advancePayment: {
+        provider,
+        providerOrderId: razorpayOrderId,
+        providerPaymentId: razorpayPaymentId,
+        razorpayOrderId,
+        razorpayPaymentId,
+        status: 'paid',
+        paidAt: new Date(),
+      },
       finalPayment: done ? { status: 'not_due' } : { status: 'pending' },
       status: done ? 'completed' : 'advance_paid',
     });

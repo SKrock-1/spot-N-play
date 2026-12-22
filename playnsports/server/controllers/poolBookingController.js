@@ -1,18 +1,18 @@
 import asyncHandler from 'express-async-handler';
-import crypto from 'crypto';
 import Ground from '../models/Ground.js';
 import Booking from '../models/Booking.js';
 import Payment from '../models/Payment.js';
 import User from '../models/User.js';
 import PoolBookingSlot from '../models/PoolBookingSlot.js';
-import { getRazorpay } from '../utils/razorpay.js';
 import { splitAmount, sanitizeBookingForPlayer } from '../utils/bookingEngine.js';
 import { generateTicketId } from '../utils/ticket.js';
 import { sendPoolBookingEmail } from '../utils/sendEmail.js';
 import { notifySlotBooked, notifyPoolBookingConfirmed } from '../services/notificationService.js';
 import { signPoolQr, verifyPoolQr } from '../utils/poolQr.js';
 import { awardForPayment } from '../services/fitService.js';
-import { assertOrderMatches } from '../utils/orderGuard.js';
+import { payments, orderResponse } from '../utils/payments/index.js';
+import { confirmPayment } from '../utils/payments/confirm.js';
+import { redeemOrder } from '../utils/payments/redeem.js';
 import {
   todayStr, isWithinBookingWindow, MAX_ADVANCE_DAYS, MAX_DAILY_HEADCOUNT,
   getOrCreateConfig, effectiveBlocksForDate, findEffectiveBlock, claimPoolSlotCapacity, releasePoolSlotCapacity,
@@ -190,9 +190,8 @@ const createPoolOrder = asyncHandler(async (req, res) => {
     res.status(err.status || 400); throw err;
   }
 
-  const razorpay = getRazorpay();
-  const order = await razorpay.orders.create({
-    amount: ctx.priceInfo.totalAmount * 100,
+  const order = await payments.createOrder({
+    amountPaise: Math.round(ctx.priceInfo.totalAmount * 100),
     currency: 'INR',
     receipt: `pool_${Date.now()}`,
     notes: {
@@ -201,13 +200,17 @@ const createPoolOrder = asyncHandler(async (req, res) => {
       partySize: String(ctx.partySize),
       amount: String(ctx.priceInfo.totalAmount),
     },
+    customer: {
+      id: req.user._id.toString(),
+      name: req.user.name,
+      email: req.user.email,
+      phone: req.user.phone,
+    },
   });
 
   res.json({
-    orderId: order.id,
+    ...orderResponse(order),
     amount: ctx.priceInfo.totalAmount,
-    currency: 'INR',
-    keyId: process.env.RAZORPAY_KEY_ID,
     ground: { name: ground.name, address: ground.address },
     pool: { name: ctx.pool.name },
     slot: { date: ctx.date, startTime: ctx.startTime, endTime: ctx.block.endTime, category: ctx.block.category },
@@ -220,13 +223,6 @@ const createPoolOrder = asyncHandler(async (req, res) => {
 });
 
 const verifyPoolPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-
-  const body = `${razorpayOrderId}|${razorpayPaymentId}`;
-  const expectedSignature = crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(body).digest('hex');
-  if (expectedSignature !== razorpaySignature) { res.status(400); throw new Error('Payment verification failed'); }
-
-  const razorpay = getRazorpay();
   const { ground, error } = await loadLiveBookablePool(req.params.groundId);
   if (error) { res.status(error.status); throw new Error(error.message); }
 
@@ -238,33 +234,37 @@ const verifyPoolPayment = asyncHandler(async (req, res) => {
   } catch (err) {
     res.status(err.status || 400); throw err;
   }
-  try {
-    await assertOrderMatches({
-      razorpay,
-      orderId: razorpayOrderId,
-      expectedAmount: ctx.priceInfo.totalAmount,
-      playerId: req.user._id,
-      kind: 'pool_full',
-      match: {
-        groundId: String(ground._id),
-        poolId: String(ctx.pool._id),
-        date: ctx.date,
-        startTime: ctx.startTime,
-        partySize: String(ctx.partySize),
-      },
-    });
-  } catch (err) {
-    res.status(err.status || 400); throw err;
-  }
 
-  await finalizePoolBooking(req, res, { razorpayOrderId, razorpayPaymentId, dummy: false, ctx });
+  const confirmed = await confirmPayment({
+    body: req.body,
+    expectedAmount: ctx.priceInfo.totalAmount,
+    playerId: req.user._id,
+    kind: 'pool_full',
+    match: {
+      groundId: String(ground._id),
+      poolId: String(ctx.pool._id),
+      date: ctx.date,
+      startTime: ctx.startTime,
+      partySize: String(ctx.partySize),
+    },
+  });
+
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'pool_full' });
+
+  await finalizePoolBooking(req, res, {
+    orderId: confirmed.orderId,
+    paymentId: confirmed.paymentId,
+    provider: confirmed.provider,
+    dummy: false,
+    ctx,
+  });
 });
 
 // Shared tail of real + dummy verification: re-resolves the booking context
 // server-side, atomically claims capacity, creates the Booking + Payment,
 // and fires email/notifications. The ONLY difference between callers is how
 // payment authenticity was established — everything downstream is identical.
-const finalizePoolBooking = async (req, res, { razorpayOrderId, razorpayPaymentId, dummy, ctx: preCtx }) => {
+const finalizePoolBooking = async (req, res, { orderId, paymentId, provider = 'razorpay', dummy, ctx: preCtx }) => {
   const { medicalCertificateUrl } = req.body;
   const { ground, error } = await loadLiveBookablePool(req.params.groundId);
   if (error) { res.status(error.status); throw new Error(error.message); }
@@ -339,7 +339,15 @@ const finalizePoolBooking = async (req, res, { razorpayOrderId, razorpayPaymentI
     commissionPercent: ctx.priceInfo.commissionPercent,
     platformCommission: ctx.priceInfo.platformCommission,
     ownerPayout: ctx.priceInfo.ownerPayout,
-    advancePayment: { razorpayOrderId, razorpayPaymentId, status: 'paid', paidAt: new Date() },
+    advancePayment: {
+      provider,
+      providerOrderId: orderId,
+      providerPaymentId: paymentId,
+      razorpayOrderId: orderId,
+      razorpayPaymentId: paymentId,
+      status: 'paid',
+      paidAt: new Date(),
+    },
     finalPayment: { status: 'not_due' },
     status: 'completed',
   });
@@ -388,7 +396,7 @@ const dummyVerifyPoolPayment = asyncHandler(async (req, res) => {
     res.status(403); throw new Error('Dummy payments are disabled');
   }
   const stamp = `dummy_${Date.now()}`;
-  await finalizePoolBooking(req, res, { razorpayOrderId: stamp, razorpayPaymentId: null, dummy: true });
+  await finalizePoolBooking(req, res, { orderId: stamp, paymentId: null, provider: 'dummy', dummy: true });
 });
 
 // ── Player: QR payloads for my active pool tickets (signed) ──────────────
@@ -530,12 +538,28 @@ const adminCancelPoolBooking = asyncHandler(async (req, res) => {
   if (['cancelled', 'refunded'].includes(booking.status)) { res.status(400); throw new Error('Already cancelled'); }
 
   const payment = booking.payment ? await Payment.findById(booking.payment._id) : null;
-  if (payment?.advancePayment?.razorpayPaymentId) {
-    const razorpay = getRazorpay();
-    const refund = await razorpay.payments.refund(payment.advancePayment.razorpayPaymentId, {
-      amount: payment.totalAmount * 100,
+  const advance = payment?.advancePayment;
+  if (
+    advance &&
+    advance.provider !== 'dummy' &&
+    (advance.providerOrderId || advance.razorpayPaymentId)
+  ) {
+    const refund = await payments.refund({
+      // Legacy documents have no provider stored; they were all Razorpay.
+      provider: advance.provider || 'razorpay',
+      orderId: advance.providerOrderId || advance.razorpayOrderId,
+      paymentId: advance.providerPaymentId || advance.razorpayPaymentId,
+      amountPaise: Math.round(payment.totalAmount * 100),
+      notes: { bookingId: String(booking._id), type: 'refund' },
     });
-    payment.refund = { razorpayRefundId: refund.id, amount: payment.totalAmount, status: 'processed', processedAt: new Date() };
+    payment.refund = {
+      provider: refund.provider,
+      providerRefundId: refund.id,
+      razorpayRefundId: refund.id,
+      amount: payment.totalAmount,
+      status: 'processed',
+      processedAt: new Date(),
+    };
     payment.status = 'refunded';
     await payment.save();
   }

@@ -16,6 +16,9 @@ const xlMembershipSchema = new mongoose.Schema(
     expiresAt: { type: Date, required: true, index: true },
     status: { type: String, enum: ['active', 'expired'], default: 'active' },
     payment: {
+      provider: String,
+      providerOrderId: String,
+      providerPaymentId: String,
       razorpayOrderId: String,
       razorpayPaymentId: String,
     },

@@ -1,5 +1,6 @@
 import express from 'express';
 import { protect } from '../middleware/authMiddleware.js';
+import { authorizeRoles } from '../middleware/roleMiddleware.js';
 import {
   getMySubscriptionsHandler,
   getSubscriptionByIdHandler,
@@ -23,8 +24,8 @@ router.get('/my-subscriptions', protect, getMySubscriptionsHandler);
 router.post('/order', protect, createSubscriptionOrderHandler);
 router.post('/verify', protect, verifySubscriptionPaymentHandler);
 
-// Create a new direct subscription (manual / internal)
-router.post('/', protect, createSubscriptionHandler);
+// Create a subscription without payment (admins only)
+router.post('/', protect, authorizeRoles('admin'), createSubscriptionHandler);
 
 // Get single subscription details
 router.get('/:id', protect, getSubscriptionByIdHandler);

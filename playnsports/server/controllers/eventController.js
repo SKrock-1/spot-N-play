@@ -1,6 +1,4 @@
 import asyncHandler from 'express-async-handler';
-import crypto from 'crypto';
-import Razorpay from 'razorpay';
 import Event from '../models/Event.js';
 import Ticket from '../models/Ticket.js';
 import User from '../models/User.js';
@@ -10,6 +8,9 @@ import { sendEventTicketEmail } from '../utils/sendEmail.js';
 import { notifyEventTicketIssued, notifyEventCheckedIn } from '../services/notificationService.js';
 import { requireSafeHttpUrl } from '../utils/safeUrl.js';
 import { sendBgusInvites } from '../utils/whatsappService.js';
+import { payments, orderResponse } from '../utils/payments/index.js';
+import { confirmPayment } from '../utils/payments/confirm.js';
+import { redeemOrder } from '../utils/payments/redeem.js';
 
 // Mirrors the confirmed booking into a standalone Ticket collection so the
 // app can show a player's tickets (with QR/ticket-id) without re-populating
@@ -41,22 +42,6 @@ const saveTicketToDatabase = async (user, event, ticketId, paymentStatus = 'free
   } catch (err) {
     console.error('Error saving Ticket DB record:', err.message);
   }
-};
-
-// Built lazily, per request — NOT at module load time.
-// This file gets imported (via eventRoutes.js) before server.js calls
-// dotenv.config(), so a top-level `new Razorpay(...)` here would freeze in
-// undefined key_id/key_secret for the lifetime of the process, causing every
-// event payment to fail authentication with an opaque 500. Building the
-// client inside the request handler guarantees process.env is populated.
-const getRazorpay = () => {
-  if (!process.env.RAZORPAY_KEY_ID || !process.env.RAZORPAY_KEY_SECRET) {
-    throw new Error('Razorpay credentials not configured in environment variables');
-  }
-  return new Razorpay({
-    key_id: process.env.RAZORPAY_KEY_ID,
-    key_secret: process.env.RAZORPAY_KEY_SECRET,
-  });
 };
 
 const todayStr = () => new Date().toISOString().split('T')[0];
@@ -1070,35 +1055,38 @@ const createSubEventOrder = asyncHandler(async (req, res) => {
     }
   }
 
-  const razorpay = getRazorpay();
   const amount = subEvent.price * quantity;
 
   let order;
   try {
-    order = await razorpay.orders.create({
-      amount: amount * 100,
+    order = await payments.createOrder({
+      amountPaise: Math.round(amount * 100),
       currency: 'INR',
-      // Razorpay caps `receipt` at 40 characters.
       receipt: `sev_${subEvent._id.toString().slice(-10)}_${Date.now()}`,
       notes: {
         eventId: event._id.toString(),
         subEventId: subEvent._id.toString(),
         userId: req.user._id.toString(),
+        playerId: req.user._id.toString(),
         quantity: String(quantity),
         type: 'subevent_booking',
       },
+      customer: {
+        id: req.user._id.toString(),
+        name: req.user.name,
+        email: req.user.email,
+        phone: req.user.phone,
+      },
     });
   } catch (err) {
-    const reason = err?.error?.description || err.message || 'Unknown Razorpay error';
-    res.status(err?.statusCode && err.statusCode < 500 ? 400 : 502);
+    const reason = err?.error?.description || err.message || 'Unknown payment error';
+    res.status((err?.statusCode || err?.status || 500) < 500 ? 400 : 502);
     throw new Error(`Could not create payment order: ${reason}`);
   }
 
   res.json({
-    orderId: order.id,
+    ...orderResponse(order),
     amount,
-    currency: 'INR',
-    keyId: process.env.RAZORPAY_KEY_ID,
     event: { _id: event._id, title: event.title },
     subEvent: { _id: subEvent._id, title: subEvent.title },
     quantity,
@@ -1107,18 +1095,7 @@ const createSubEventOrder = asyncHandler(async (req, res) => {
 
 // POST /api/events/:id/subevents/:subId/pay/verify
 const verifySubEventPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature, quantity } = req.body;
-
-  const body = `${razorpayOrderId}|${razorpayPaymentId}`;
-  const expectedSignature = crypto
-    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-    .update(body)
-    .digest('hex');
-
-  if (expectedSignature !== razorpaySignature) {
-    res.status(400);
-    throw new Error('Payment verification failed');
-  }
+  const { quantity } = req.body;
 
   const event = await Event.findById(req.params.id);
   if (!event) { res.status(404); throw new Error('Event not found'); }
@@ -1131,11 +1108,29 @@ const verifySubEventPayment = asyncHandler(async (req, res) => {
     throw err;
   }
 
+  const qty = subEvent.registrationType === 'team' ? 1 : (Number(quantity) || 1);
+
+  const confirmed = await confirmPayment({
+    body: req.body,
+    expectedAmount: subEvent.price * qty,
+    playerId: req.user._id,
+    kind: 'subevent_booking',
+    match: {
+      eventId: String(event._id),
+      subEventId: String(subEvent._id),
+      quantity: String(qty),
+    },
+  });
+  const paidOrderId = confirmed.orderId;
+  const paidPaymentId = confirmed.paymentId;
+
   // Idempotency: same guard as the flat-event payment path — a retried
   // verify call for a booking that already went through should just
   // return the existing ticket rather than erroring or double-booking.
   const existingBooking = subEvent.bookings.find(
-    (b) => b.user.toString() === req.user._id.toString() || b.razorpayPaymentId === razorpayPaymentId
+    (b) =>
+      b.user.toString() === req.user._id.toString() ||
+      (paidPaymentId && b.razorpayPaymentId === paidPaymentId)
   );
   if (existingBooking) {
     return res.json({
@@ -1146,7 +1141,6 @@ const verifySubEventPayment = asyncHandler(async (req, res) => {
     });
   }
 
-  const qty = subEvent.registrationType === 'team' ? 1 : (Number(quantity) || 1);
   try {
     assertSubEventJoinable(event, subEvent, req.user, qty);
   } catch (err) {
@@ -1164,14 +1158,16 @@ const verifySubEventPayment = asyncHandler(async (req, res) => {
     }
   }
 
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'subevent_booking' });
+
   const ticketId = generateTicketId();
   subEvent.bookings.push({
     user: req.user._id,
     quantity: qty,
     paymentStatus: 'paid',
     amountPaid: subEvent.price * qty,
-    razorpayOrderId,
-    razorpayPaymentId,
+    razorpayOrderId: paidOrderId,
+    razorpayPaymentId: paidPaymentId,
     ticketId,
     ...teamFields,
     ...getRegFormFields(event, req.body),
@@ -1232,15 +1228,14 @@ const createEventOrder = asyncHandler(async (req, res) => {
     }
   }
 
-  const razorpay = getRazorpay();
   const orderAmount = teamFields ? getTeamPrice(event, teamFields) : event.price;
 
   let order;
   try {
-    order = await razorpay.orders.create({
-      amount: orderAmount * 100,
+    order = await payments.createOrder({
+      amountPaise: Math.round(orderAmount * 100),
       currency: 'INR',
-      // Razorpay caps `receipt` at 40 characters. A full ObjectId + timestamp
+      // Providers cap receipt/reference length. A full ObjectId + timestamp
       // ("event_<24-char id>_<13-digit timestamp>") is 44 chars and gets
       // rejected — use the id's last 10 chars instead, still unique enough
       // paired with the timestamp.
@@ -1248,49 +1243,62 @@ const createEventOrder = asyncHandler(async (req, res) => {
       notes: {
         eventId: event._id.toString(),
         userId: req.user._id.toString(),
+        playerId: req.user._id.toString(),
         type: 'event_join',
+      },
+      customer: {
+        id: req.user._id.toString(),
+        name: req.user.name,
+        email: req.user.email,
+        phone: req.user.phone,
       },
     });
   } catch (err) {
-    // Razorpay SDK errors nest the real reason under err.error.description —
-    // err.message alone is often a generic "Request failed" string, which is
-    // why this used to surface as an unhelpful bare 500.
-    const reason = err?.error?.description || err.message || 'Unknown Razorpay error';
-    res.status(err?.statusCode && err.statusCode < 500 ? 400 : 502);
+    const reason = err?.error?.description || err.message || 'Unknown payment error';
+    res.status((err?.statusCode || err?.status || 500) < 500 ? 400 : 502);
     throw new Error(`Could not create payment order: ${reason}`);
   }
 
   res.json({
-    orderId: order.id,
+    ...orderResponse(order),
     amount: orderAmount,
-    currency: 'INR',
-    keyId: process.env.RAZORPAY_KEY_ID,
     event: { _id: event._id, title: event.title },
   });
 });
 
 const verifyEventPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
-
-  const body = `${razorpayOrderId}|${razorpayPaymentId}`;
-  const expectedSignature = crypto
-    .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-    .update(body)
-    .digest('hex');
-
-  if (expectedSignature !== razorpaySignature) {
-    res.status(400);
-    throw new Error('Payment verification failed');
-  }
-
   const event = await Event.findById(req.params.id);
   if (!event) { res.status(404); throw new Error('Event not found'); }
+
+  let teamFields = {};
+  if (event.registrationType === 'team') {
+    try {
+      teamFields = validateTeamRoster(event.teamSize, req.body, event);
+    } catch (err) {
+      res.status(400);
+      throw err;
+    }
+  }
+
+  const expectedAmount = teamFields.teamName ? getTeamPrice(event, teamFields) : event.price;
+
+  const confirmed = await confirmPayment({
+    body: req.body,
+    expectedAmount,
+    playerId: req.user._id,
+    kind: 'event_join',
+    match: { eventId: String(event._id) },
+  });
+  const paidOrderId = confirmed.orderId;
+  const paidPaymentId = confirmed.paymentId;
 
   // Idempotency: if this payment (or this user) was already recorded —
   // e.g. the verify call fired twice from a flaky network retry — just
   // hand back the existing ticket instead of erroring or double-booking.
   const existingParticipant = event.participants.find(
-    (p) => p.user.toString() === req.user._id.toString() || p.razorpayPaymentId === razorpayPaymentId
+    (p) =>
+      p.user.toString() === req.user._id.toString() ||
+      (paidPaymentId && p.razorpayPaymentId === paidPaymentId)
   );
   if (existingParticipant) {
     return res.json({
@@ -1307,25 +1315,17 @@ const verifyEventPayment = asyncHandler(async (req, res) => {
     throw err;
   }
 
-  let teamFields = {};
-  if (event.registrationType === 'team') {
-    try {
-      teamFields = validateTeamRoster(event.teamSize, req.body, event);
-    } catch (err) {
-      res.status(400);
-      throw err;
-    }
-  }
+  await redeemOrder(confirmed, { userId: req.user._id, kind: 'event_join' });
 
   const ticketId = generateTicketId();
-  const paidAmount = teamFields.teamName ? getTeamPrice(event, teamFields) : event.price;
+  const paidAmount = expectedAmount;
 
   event.participants.push({
     user: req.user._id,
     paymentStatus: 'paid',
     amountPaid: paidAmount,
-    razorpayOrderId,
-    razorpayPaymentId,
+    razorpayOrderId: paidOrderId,
+    razorpayPaymentId: paidPaymentId,
     ticketId,
     ...teamFields,
     ...getRegFormFields(event, req.body),

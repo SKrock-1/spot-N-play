@@ -8,6 +8,7 @@ import { dataStore } from '../utils/dataStore';
 import PoolQr from './PoolQr';
 import PoolBookingGuide from './PoolBookingGuide';
 import PoolRules from './PoolRules';
+import { openCheckout } from '../utils/checkout';
 
 const useLocalStyles = () => {
   useEffect(() => {
@@ -113,16 +114,6 @@ const priceRangeLabel = (planType) => {
   const min = Math.min(...prices), max = Math.max(...prices);
   return min === max ? `\u20b9${min}` : `\u20b9${min}\u2013${max}`;
 };
-
-const loadRazorpayScript = () => new Promise((resolve) => {
-  if (document.getElementById('razorpay-script')) return resolve(true);
-  const script = document.createElement('script');
-  script.id = 'razorpay-script';
-  script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-  script.onload = () => resolve(true);
-  script.onerror = () => resolve(false);
-  document.body.appendChild(script);
-});
 
 const Stepper = ({ step, onJump, steps }) => {
   const list = steps || STEPS_HOURLY;
@@ -374,8 +365,6 @@ const PoolBookingPanel = ({ ground, user, showMessage }) => {
     const finalParty = clampPartyUi(partyInput);
     setParty(finalParty);
     setPaying(true);
-    const scriptLoaded = await loadRazorpayScript();
-    if (!scriptLoaded) { showMessage?.('Razorpay failed to load. Check your connection.', 'error'); setPaying(false); return; }
 
     const bookingBody = {
       poolId: activePool.poolId, date: selectedDate, startTime: chosenSlot.startTime,
@@ -384,42 +373,37 @@ const PoolBookingPanel = ({ ground, user, showMessage }) => {
 
     try {
       const { data } = await API.post(`/pools/${ground._id}/order`, bookingBody);
-      const options = {
-        key: data.keyId,
-        amount: data.amount * 100,
-        currency: data.currency,
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'PLAYNSPORTS',
         description: `${ground.name} — ${activePool.name} — ${selectedDate} ${fmtTime(chosenSlot.startTime)}`,
-        order_id: data.orderId,
-        handler: async (response) => {
-          try {
-            const { data: result } = await API.post(`/pools/${ground._id}/verify`, {
-              ...bookingBody,
-              razorpayOrderId: response.razorpay_order_id,
-              razorpayPaymentId: response.razorpay_payment_id,
-              razorpaySignature: response.razorpay_signature,
-              medicalCertificateUrl: certUrl,
-            });
-            setTicket(result.booking);
-            if (result.earned?.fitcoin > 0) setEarned(result.earned);
-            showMessage?.('Payment successful — booked');
-            dataStore.invalidate('dashboard:player:subscriptions');
-            dataStore.invalidate('dashboard:player:payments');
-            dataStore.invalidate('dashboard:player:bookings');
-            fetchAll();
-          } catch (err) {
-            showMessage?.(err.response?.data?.message || 'Payment verification failed', 'error');
-          } finally {
-            setPaying(false);
-          }
-        },
-        prefill: { name: user?.name, email: user?.email, contact: user?.phone },
-        theme: { color: '#22c55e' },
-        modal: { ondismiss: () => { showMessage?.('Payment cancelled', 'error'); setPaying(false); } },
-      };
-      new window.Razorpay(options).open();
+        user,
+        themeColor: '#22c55e',
+      });
+      try {
+        const { data: result } = await API.post(`/pools/${ground._id}/verify`, {
+          ...bookingBody,
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+          medicalCertificateUrl: certUrl,
+        });
+        setTicket(result.booking);
+        if (result.earned?.fitcoin > 0) setEarned(result.earned);
+        showMessage?.('Payment successful — booked');
+        dataStore.invalidate('dashboard:player:subscriptions');
+        dataStore.invalidate('dashboard:player:payments');
+        dataStore.invalidate('dashboard:player:bookings');
+        fetchAll();
+      } catch (err) {
+        showMessage?.(err.response?.data?.message || 'Payment verification failed', 'error');
+      } finally {
+        setPaying(false);
+      }
     } catch (err) {
-      showMessage?.(err.response?.data?.message || 'Could not start payment', 'error');
+      if (err?.dismissed) showMessage?.('Payment cancelled', 'error');
+      else showMessage?.(err.response?.data?.message || err.message || 'Could not start payment', 'error');
       setPaying(false);
     }
   };

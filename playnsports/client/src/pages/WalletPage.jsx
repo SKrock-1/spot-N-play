@@ -3,6 +3,7 @@ import API from '../api/axios';
 import Navbar from '../components/Navbar';
 import InviteShareButtons from '../components/InviteShareButtons';
 import { useAuth } from '../context/AuthContext';
+import { openCheckout } from '../utils/checkout';
 
 // Wallet — Fitcoin balance, Fit Points score, Buy Fitcoin with real money,
 // and the Invite & Earn panel.
@@ -26,18 +27,6 @@ const PRESET_AMOUNTS = [
 ];
 
 const fmtNum = (n) => Number(n || 0).toLocaleString('en-IN');
-
-const loadRazorpay = () =>
-  new Promise((resolve) => {
-    if (typeof window !== 'undefined' && window.Razorpay) return resolve(true);
-    if (document.getElementById('razorpay-checkout-script')) return resolve(true);
-    const script = document.createElement('script');
-    script.id = 'razorpay-checkout-script';
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
-    document.body.appendChild(script);
-  });
 
 const WalletPage = () => {
   const [tab, setTab] = useState('overview');
@@ -129,54 +118,31 @@ const WalletPage = () => {
         return;
       }
 
-      const loaded = await loadRazorpay();
-      if (!loaded || !window.Razorpay) {
-        flash('Payment gateway failed to load. Please try again.');
-        setPurchasing(false);
-        return;
-      }
-
-      const options = {
-        key: data.keyId,
-        amount: Math.round(data.amount * 100),
-        currency: data.currency || 'INR',
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'spotNplay',
         description: `Buy ${data.fitcoins || data.amount} Fitcoin (1 ₹ = 1 FC)`,
-        order_id: data.orderId,
-        prefill: {
-          name: user?.name || '',
-          email: user?.email || '',
-          contact: user?.phone || '',
-        },
-        theme: { color: '#00c968' },
-        handler: async (response) => {
-          try {
-            const verifyRes = await API.post('/users/fit/verify-payment', {
-              razorpayOrderId: response.razorpay_order_id,
-              razorpayPaymentId: response.razorpay_payment_id,
-              razorpaySignature: response.razorpay_signature,
-              amount: data.amount,
-            });
-            flash(verifyRes.data.message || `Successfully purchased ${data.amount} Fitcoins! 🪙`);
-            const w = await API.get('/users/fit/wallet');
-            setWallet(w.data);
-          } catch (err) {
-            flash(err.response?.data?.message || 'Payment verification failed');
-          } finally {
-            setPurchasing(false);
-          }
-        },
-        modal: {
-          ondismiss: () => {
-            setPurchasing(false);
-          },
-        },
-      };
+        user,
+        themeColor: '#00c968',
+      });
 
-      const rzp = new window.Razorpay(options);
-      rzp.open();
+      try {
+        const verifyRes = await API.post('/users/fit/verify-payment', {
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+        });
+        flash(verifyRes.data.message || `Successfully purchased ${data.amount} Fitcoins! 🪙`);
+        const w = await API.get('/users/fit/wallet');
+        setWallet(w.data);
+      } catch (err) {
+        flash(err.response?.data?.message || 'Payment verification failed');
+      } finally {
+        setPurchasing(false);
+      }
     } catch (err) {
-      flash(err.response?.data?.message || 'Failed to initiate purchase');
+      if (!err?.dismissed) flash(err.response?.data?.message || err.message || 'Failed to initiate purchase');
       setPurchasing(false);
     }
   };

@@ -12,17 +12,7 @@ import BgusLftPool from '../components/events/BgusLftPool.jsx';
 import { SPORT_EMOJI, eventLabel, sportLabel, formatEventDate, formatEventTime, approvalColor } from '../components/events/eventConstants.js';
 import { EVENT_STYLES, EVENT_DETAIL_STYLES } from '../components/events/eventStyles.js';
 import SEO from '../components/SEO';
-
-const loadRazorpayScript = () =>
-  new Promise((resolve) => {
-    if (document.getElementById('razorpay-script')) return resolve(true);
-    const s = document.createElement('script');
-    s.id = 'razorpay-script';
-    s.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    s.onload = () => resolve(true);
-    s.onerror = () => resolve(false);
-    document.body.appendChild(s);
-  });
+import { openCheckout } from '../utils/checkout';
 
 const EventDetailPage = () => {
   const { id } = useParams();
@@ -164,12 +154,6 @@ const EventDetailPage = () => {
   /* ── PAYMENT — calls the ORIGINAL eventController endpoints ── */
   const handlePay = async (extra = {}) => {
     setActionLoading(true);
-    const scriptLoaded = await loadRazorpayScript();
-    if (!scriptLoaded) {
-      flash('Razorpay failed to load. Check your connection.', 'error');
-      setActionLoading(false);
-      return;
-    }
 
     try {
       // Uses the original route: POST /api/events/:id/pay/order  (eventController.js)
@@ -177,51 +161,38 @@ const EventDetailPage = () => {
 
       // keep team/college fields for verify
       const verifyExtra = extra;
-      const options = {
-        key: data.keyId,
-        amount: data.amount * 100,
-        currency: data.currency,
+
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'spotNplay',
         description: `Join — ${data.event.title}`,
-        order_id: data.orderId,
-        handler: async (response) => {
-          try {
-            // Uses the original route: POST /api/events/:id/pay/verify  (eventController.js)
-            await API.post(`/events/${id}/pay/verify`, {
-              razorpayOrderId: response.razorpay_order_id,
-              razorpayPaymentId: response.razorpay_payment_id,
-              razorpaySignature: response.razorpay_signature,
-              ...verifyExtra,
-            });
-            flash('Payment successful — you joined the event 🎉');
-            fetchEvent();
-          } catch (err) {
-            flash(err.response?.data?.message || 'Payment verification failed', 'error');
-          } finally {
-            setActionLoading(false);
-          }
-        },
-        prefill: {
-          name: user?.name,
-          email: user?.email,
-          contact: user?.phone,
-        },
-        theme: { color: '#4ade80' },
-        modal: {
-          ondismiss: () => {
-            flash('Payment cancelled', 'error');
-            setActionLoading(false);
-          },
-        },
-      };
+        user,
+        themeColor: '#4ade80',
+      });
 
-      const rzp = new window.Razorpay(options);
-      rzp.open();
+      try {
+        // Uses the original route: POST /api/events/:id/pay/verify  (eventController.js)
+        await API.post(`/events/${id}/pay/verify`, {
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+          ...verifyExtra,
+        });
+        flash('Payment successful — you joined the event 🎉');
+        fetchEvent();
+      } catch (err) {
+        flash(err.response?.data?.message || 'Payment verification failed', 'error');
+      } finally {
+        setActionLoading(false);
+      }
     } catch (err) {
-      if (err.response?.data?.code === 'EMAIL_NOT_VERIFIED') {
+      if (err?.dismissed) {
+        flash('Payment cancelled', 'error');
+      } else if (err.response?.data?.code === 'EMAIL_NOT_VERIFIED') {
         flash('Please verify your email first — head to your profile to verify, then come back and pay.', 'error');
       } else {
-        flash(err.response?.data?.message || 'Failed to start payment', 'error');
+        flash(err.response?.data?.message || err.message || 'Failed to start payment', 'error');
       }
       setActionLoading(false);
     }

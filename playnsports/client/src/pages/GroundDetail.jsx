@@ -8,6 +8,7 @@ import PoolBookingPanel from '../components/PoolBookingPanel';
 import XlArenaBookingPanel from '../components/XlArenaBookingPanel';
 import SocialBadmintonBooking from '../components/SocialBadmintonBooking';
 import CustomPriceModal from '../components/CustomPriceModal';
+import { openCheckout } from '../utils/checkout';
 
 // Arena venues or any venue with booking requests enabled get the exclusive turf
 // booking panel (6 stages when booking requests are ON, 5 stages when OFF).
@@ -411,28 +412,9 @@ const GroundDetail = () => {
     setTimeout(() => setMessage(''), 4000);
   };
 
-  const loadRazorpayScript = () => {
-    return new Promise((resolve) => {
-      if (document.getElementById('razorpay-script')) return resolve(true);
-      const script = document.createElement('script');
-      script.id = 'razorpay-script';
-      script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      script.onload = () => resolve(true);
-      script.onerror = () => resolve(false);
-      document.body.appendChild(script);
-    });
-  };
-
   const handleAdvancePayment = async () => {
     if (!selectedSlot) return;
     setPaymentLoading(true);
-
-    const scriptLoaded = await loadRazorpayScript();
-    if (!scriptLoaded) {
-      showMessage('Razorpay failed to load. Check internet connection.', 'error');
-      setPaymentLoading(false);
-      return;
-    }
 
     try {
       const { data } = await API.post(`/payments/grounds/${id}/advance-order`, {
@@ -440,94 +422,71 @@ const GroundDetail = () => {
         partySize,
       });
 
-      const options = {
-        key: data.keyId,
-        amount: data.amount * 100,
-        currency: data.currency,
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'PLAYNSPORTS',
         description: `Advance (30%) — ${data.ground.name}`,
-        order_id: data.orderId,
-        handler: async (response) => {
-          try {
-            const { data: done } = await API.post(`/payments/grounds/${id}/verify-advance`, {
-              razorpayOrderId: response.razorpay_order_id,
-              razorpayPaymentId: response.razorpay_payment_id,
-              razorpaySignature: response.razorpay_signature,
-              slotId: selectedSlot._id,
-              partySize,
-            });
-            showMessage(done?.earned?.fitcoin > 0
-              ? `Advance paid — slot booked ✅ +${Number(done.earned.fitcoin).toLocaleString('en-IN')} Fitcoin!`
-              : 'Advance payment successful! Slot booked ✅');
-            setSelectedSlot(null);
-            setPartySize(1);
-            setWizardStep(1);
-            setWizardDate(null);
-            fetchGround();
-            fetchMyPayments();
-            setActiveTab('payments');
-          } catch {
-            showMessage('Payment verification failed ❌', 'error');
-          }
-        },
-        prefill: {
-          name: user?.name,
-          email: user?.email,
-          contact: user?.phone,
-        },
-        theme: { color: '#4ade80' },
-        modal: {
-          ondismiss: () => {
-            showMessage('Payment cancelled', 'error');
-            setPaymentLoading(false);
-          },
-        },
-      };
+        user,
+        themeColor: '#4ade80',
+      });
 
-      const rzp = new window.Razorpay(options);
-      rzp.open();
+      try {
+        const { data: done } = await API.post(`/payments/grounds/${id}/verify-advance`, {
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+          slotId: selectedSlot._id,
+          partySize,
+        });
+        showMessage(done?.earned?.fitcoin > 0
+          ? `Advance paid — slot booked ✅ +${Number(done.earned.fitcoin).toLocaleString('en-IN')} Fitcoin!`
+          : 'Advance payment successful! Slot booked ✅');
+        setSelectedSlot(null);
+        setPartySize(1);
+        setWizardStep(1);
+        setWizardDate(null);
+        fetchGround();
+        fetchMyPayments();
+        setActiveTab('payments');
+      } catch {
+        showMessage('Payment verification failed ❌', 'error');
+      }
     } catch (err) {
-      showMessage(err.response?.data?.message || 'Failed to create order', 'error');
+      if (err?.dismissed) showMessage('Payment cancelled', 'error');
+      else showMessage(err.response?.data?.message || err.message || 'Failed to create order', 'error');
     } finally {
       setPaymentLoading(false);
     }
   };
 
   const handleFinalPayment = async (bookingId) => {
-    const scriptLoaded = await loadRazorpayScript();
-    if (!scriptLoaded) return showMessage('Razorpay failed to load', 'error');
-
     try {
       const { data } = await API.post(`/payments/bookings/${bookingId}/final-order`);
 
-      const options = {
-        key: data.keyId,
-        amount: data.amount * 100,
-        currency: data.currency,
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'PLAYNSPORTS',
         description: 'Final Payment (Remaining 70%)',
-        order_id: data.orderId,
-        handler: async (response) => {
-          try {
-            await API.post(`/payments/bookings/${bookingId}/verify-final`, {
-              razorpayOrderId: response.razorpay_order_id,
-              razorpayPaymentId: response.razorpay_payment_id,
-              razorpaySignature: response.razorpay_signature,
-            });
-            showMessage('Final payment done! Booking completed 🎉');
-            fetchMyPayments();
-          } catch {
-            showMessage('Final payment verification failed ❌', 'error');
-          }
-        },
-        prefill: { name: user?.name, email: user?.email, contact: user?.phone },
-        theme: { color: '#4ade80' },
-      };
+        user,
+        themeColor: '#4ade80',
+      });
 
-      const rzp = new window.Razorpay(options);
-      rzp.open();
+      try {
+        await API.post(`/payments/bookings/${bookingId}/verify-final`, {
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+        });
+        showMessage('Final payment done! Booking completed 🎉');
+        fetchMyPayments();
+      } catch {
+        showMessage('Final payment verification failed ❌', 'error');
+      }
     } catch (err) {
-      showMessage(err.response?.data?.message || 'Failed', 'error');
+      if (err?.dismissed) showMessage('Payment cancelled', 'error');
+      else showMessage(err.response?.data?.message || err.message || 'Failed', 'error');
     }
   };
 

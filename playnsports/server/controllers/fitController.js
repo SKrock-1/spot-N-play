@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import asyncHandler from 'express-async-handler';
 import User from '../models/User.js';
 import FitTransaction from '../models/FitTransaction.js';
@@ -6,7 +5,9 @@ import {
   ensureReferralCode, creditUser, getEconomy,
   INVITE_SIGNUP_FITPOINTS, INVITE_FIRSTBOOKING_FITPOINTS,
 } from '../services/fitService.js';
-import { getRazorpay } from '../utils/razorpay.js';
+import { payments, orderResponse } from '../utils/payments/index.js';
+import { confirmPayment } from '../utils/payments/confirm.js';
+import { redeemOrder } from '../utils/payments/redeem.js';
 
 // GET /api/users/fit/wallet — balances, invite stats, recent history
 const getMyWallet = asyncHandler(async (req, res) => {
@@ -111,88 +112,106 @@ const createFitcoinOrder = asyncHandler(async (req, res) => {
 
   // 1 Fitcoin = 1 Rupee
   const fitcoins = amount;
+  const allowDummy =
+    process.env.ALLOW_DUMMY_PAYMENTS === 'true' && process.env.NODE_ENV !== 'production';
 
-  if (process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET) {
-    try {
-      const razorpay = getRazorpay();
-      const order = await razorpay.orders.create({
-        amount: amount * 100, // in paise
-        currency: 'INR',
-        receipt: `fc_${Date.now()}_${req.user._id.toString().slice(-4)}`,
-        notes: {
-          userId: req.user._id.toString(),
-          type: 'buy_fitcoin',
-          fitcoins: String(fitcoins),
-        },
-      });
+  try {
+    const order = await payments.createOrder({
+      amountPaise: amount * 100,
+      currency: 'INR',
+      receipt: `fc_${Date.now()}_${req.user._id.toString().slice(-4)}`,
+      notes: {
+        userId: req.user._id.toString(),
+        playerId: req.user._id.toString(),
+        type: 'buy_fitcoin',
+        fitcoins: String(fitcoins),
+      },
+      customer: {
+        id: req.user._id.toString(),
+        name: req.user.name,
+        email: req.user.email,
+        phone: req.user.phone,
+      },
+    });
 
-      return res.json({
-        orderId: order.id,
-        amount,
-        fitcoins,
-        currency: 'INR',
-        keyId: process.env.RAZORPAY_KEY_ID,
-      });
-    } catch (err) {
-      console.error('Razorpay order creation error for Fitcoin purchase:', err);
+    return res.json({ ...orderResponse(order), amount, fitcoins });
+  } catch (err) {
+    if (!allowDummy) {
+      res.status(err.status || 502);
+      throw new Error(err.message || 'Could not start the payment');
     }
+    console.warn('[fit] no live gateway — issuing a dev-only test order:', err.message);
   }
 
-  // Fallback for development / test environments without active Razorpay keys
+  // Development-only fallback when no gateway is configured. Verification
+  // re-checks ALLOW_DUMMY_PAYMENTS, so this can never mint coins in prod.
   res.json({
     orderId: `test_fc_order_${Date.now()}`,
     amount,
     fitcoins,
     currency: 'INR',
-    keyId: process.env.RAZORPAY_KEY_ID || 'rzp_test_spotnplay',
+    keyId: 'rzp_test_spotnplay',
+    provider: 'dummy',
     isTest: true,
   });
 });
 
 // POST /api/users/fit/verify-payment — verify real money purchase and credit Fitcoins
 const verifyFitcoinPayment = asyncHandler(async (req, res) => {
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature, amount } = req.body;
-  const numAmount = Math.round(Number(amount) || 0);
+  const isDevDummy = String(
+    req.body.razorpayOrderId || req.body.orderId || req.body.razorpay_order_id || ''
+  ).startsWith('test_fc_order_');
 
-  if (numAmount <= 0) {
+  let fitcoinsToCredit;
+  let confirmed = null;
+
+  if (isDevDummy) {
+    if (process.env.ALLOW_DUMMY_PAYMENTS !== 'true' || process.env.NODE_ENV === 'production') {
+      res.status(400);
+      throw new Error('Invalid payment order');
+    }
+    fitcoinsToCredit = Math.round(Number(req.body.amount) || 0);
+  } else {
+    // Never credit a client-supplied amount: fetch the order server-side and
+    // credit exactly what was actually paid.
+    confirmed = await confirmPayment({
+      body: req.body,
+      playerId: req.user._id,
+      kind: 'buy_fitcoin',
+    });
+    fitcoinsToCredit = Math.round(confirmed.order.amountPaise / 100);
+  }
+
+  if (!Number.isFinite(fitcoinsToCredit) || fitcoinsToCredit <= 0) {
     res.status(400);
     throw new Error('Invalid purchase amount');
   }
 
-  // Verify HMAC signature if live Razorpay keys are configured
-  if (process.env.RAZORPAY_KEY_SECRET && razorpaySignature && !razorpayOrderId?.startsWith('test_')) {
-    const generated = crypto
-      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-      .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-      .digest('hex');
-
-    if (generated !== razorpaySignature) {
-      res.status(400);
-      throw new Error('Payment verification failed. Invalid signature.');
-    }
+  if (confirmed) {
+    await redeemOrder(confirmed, { userId: req.user._id, kind: 'buy_fitcoin' });
   }
 
   // 1 Fitcoin = 1 Rupee: user gets Fitcoins directly into their wallet
   await User.updateOne(
     { _id: req.user._id },
-    { $inc: { fitcoin: numAmount, totalEarnedFitcoin: numAmount } }
+    { $inc: { fitcoin: fitcoinsToCredit, totalEarnedFitcoin: fitcoinsToCredit } }
   );
 
   await FitTransaction.create({
     user: req.user._id,
     type: 'buy_fitcoin',
-    fitcoin: numAmount,
+    fitcoin: fitcoinsToCredit,
     fitPoints: 0,
-    amountPaid: numAmount,
-    note: `Direct purchase of ${numAmount} Fitcoins (1 ₹ = 1 FC)`,
+    amountPaid: fitcoinsToCredit,
+    note: `Direct purchase of ${fitcoinsToCredit} Fitcoins (1 ₹ = 1 FC)`,
   });
 
   const updatedEconomy = await getEconomy(req.user._id);
 
   res.json({
     success: true,
-    message: `Successfully purchased ${numAmount} Fitcoins! 🪙`,
-    fitcoinsAdded: numAmount,
+    message: `Successfully purchased ${fitcoinsToCredit} Fitcoins! 🪙`,
+    fitcoinsAdded: fitcoinsToCredit,
     ...updatedEconomy,
   });
 });

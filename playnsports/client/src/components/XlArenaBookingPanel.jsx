@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import API from '../api/axios';
 import { dataStore } from '../utils/dataStore';
+import { openCheckout } from '../utils/checkout';
 
 // Exclusive turf and subscription booking panel:
 // - Single Venue View: Locked exclusively to the current venue (no other arena locations).
@@ -348,18 +349,6 @@ const XlArenaBookingPanel = ({ ground, user, showMessage, onBooked }) => {
     return '';
   };
 
-  // Razorpay loader
-  const loadRazorpay = () =>
-    new Promise((resolve) => {
-      if (document.getElementById('razorpay-script')) return resolve(true);
-      const sc = document.createElement('script');
-      sc.id = 'razorpay-script';
-      sc.src = 'https://checkout.razorpay.com/v1/checkout.js';
-      sc.onload = () => resolve(true);
-      sc.onerror = () => resolve(false);
-      document.body.appendChild(sc);
-    });
-
   // ── Membership Purchase / Activation ──
   const handleMembership = async (targetPlan) => {
     if (user?.role !== 'player') return showMessage?.('Only players can buy membership', 'error');
@@ -368,60 +357,54 @@ const XlArenaBookingPanel = ({ ground, user, showMessage, onBooked }) => {
     }
     setMemLoading(true);
     try {
-      if (!(await loadRazorpay())) return showMessage?.('Razorpay failed to load', 'error');
       const plan = targetPlan || currentPlan;
       const { data } = await API.post(`/xl/${locDoc._id}/membership/order`, {
         planName: plan.name,
         preferredHour: selectedHour || '',
       });
-      new window.Razorpay({
-        key: data.keyId,
-        amount: data.amount * 100,
-        currency: data.currency,
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'PLAYNSPORTS',
         description: `${arenaName} Membership ${plan.name} — ₹${plan.price}`,
-        order_id: data.orderId,
-        handler: async (r) => {
-          try {
-            await API.post(`/xl/${locDoc._id}/membership/verify`, {
-              razorpayOrderId: r.razorpay_order_id,
-              razorpayPaymentId: r.razorpay_payment_id,
-              razorpaySignature: r.razorpay_signature,
-              planName: plan.name,
-              preferredHour: selectedHour || '',
-            });
-            showMessage?.(`Membership activated — welcome to ${arenaName} ✅`);
-            dataStore.invalidate('dashboard:player:subscriptions');
-            dataStore.invalidate('dashboard:player:payments');
-            dataStore.invalidate('dashboard:player:bookings');
-            const { data: info } = await API.get(`/xl/${locDoc._id}/info`);
-            setXlInfo(info);
-            setSuccess({
-              message: `Membership Activated! Welcome to ${arenaName}`,
-              bookings: [
-                {
-                  date: 'Monthly Pass (30 Days)',
-                  startTime: selectedHour?.split('—')?.[0]?.trim() || 'Daily',
-                  endTime: selectedHour?.split('—')?.[1]?.trim() || 'Session',
-                  ticketId: `MEM-${Date.now().toString().slice(-6)}`,
-                },
-              ],
-              paid: plan.price,
-              remaining: 0,
-            });
-            onBooked?.();
-          } catch {
-            showMessage?.('Membership verification failed ❌', 'error');
-          } finally {
-            setMemLoading(false);
-          }
-        },
-        prefill: { name: user?.name, email: user?.email, contact: user?.phone },
-        theme: { color: '#fbbf24' },
-        modal: { ondismiss: () => setMemLoading(false) },
-      }).open();
+        user,
+        themeColor: '#fbbf24',
+      });
+      try {
+        await API.post(`/xl/${locDoc._id}/membership/verify`, {
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+          planName: plan.name,
+          preferredHour: selectedHour || '',
+        });
+        showMessage?.(`Membership activated — welcome to ${arenaName} ✅`);
+        dataStore.invalidate('dashboard:player:subscriptions');
+        dataStore.invalidate('dashboard:player:payments');
+        dataStore.invalidate('dashboard:player:bookings');
+        const { data: info } = await API.get(`/xl/${locDoc._id}/info`);
+        setXlInfo(info);
+        setSuccess({
+          message: `Membership Activated! Welcome to ${arenaName}`,
+          bookings: [
+            {
+              date: 'Monthly Pass (30 Days)',
+              startTime: selectedHour?.split('—')?.[0]?.trim() || 'Daily',
+              endTime: selectedHour?.split('—')?.[1]?.trim() || 'Session',
+              ticketId: `MEM-${Date.now().toString().slice(-6)}`,
+            },
+          ],
+          paid: plan.price,
+          remaining: 0,
+        });
+        onBooked?.();
+      } catch {
+        showMessage?.('Membership verification failed ❌', 'error');
+      } finally {
+        setMemLoading(false);
+      }
     } catch (err) {
-      showMessage?.(err.response?.data?.message || 'Membership order failed', 'error');
+      if (!err?.dismissed) showMessage?.(err.response?.data?.message || err.message || 'Membership order failed', 'error');
       setMemLoading(false);
     }
   };
@@ -532,42 +515,36 @@ const XlArenaBookingPanel = ({ ground, user, showMessage, onBooked }) => {
 
     setPayLoading(true);
     try {
-      if (!(await loadRazorpay())) return showMessage?.('Razorpay failed to load. Check internet.', 'error');
       const gid = locDoc._id;
       const { data } = await API.post(`/xl/${gid}/arena-order`, { slotIds, payMode });
-      new window.Razorpay({
-        key: data.keyId,
-        amount: data.amount * 100,
-        currency: data.currency,
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'PLAYNSPORTS',
         description: `${arenaName} — ${game?.name} · ${selectedSlots.length} slot(s)`,
-        order_id: data.orderId,
-        handler: async (r) => {
-          try {
-            const { data: done } = await API.post(`/xl/${gid}/arena-verify`, {
-              razorpayOrderId: r.razorpay_order_id,
-              razorpayPaymentId: r.razorpay_payment_id,
-              razorpaySignature: r.razorpay_signature,
-              slotIds,
-              payMode,
-            });
-            setSuccess(done);
-            setSlotIds([]);
-            setRequestStatus(null);
-            setRequestDetails(null);
-            onBooked?.();
-          } catch (err) {
-            showMessage?.(err.response?.data?.message || 'Payment verification failed ❌', 'error');
-          } finally {
-            setPayLoading(false);
-          }
-        },
-        prefill: { name: user?.name, email: user?.email, contact: user?.phone },
-        theme: { color: '#4ade80' },
-        modal: { ondismiss: () => setPayLoading(false) },
-      }).open();
+        user,
+        themeColor: '#4ade80',
+      });
+      try {
+        const { data: done } = await API.post(`/xl/${gid}/arena-verify`, {
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+          slotIds,
+          payMode,
+        });
+        setSuccess(done);
+        setSlotIds([]);
+        setRequestStatus(null);
+        setRequestDetails(null);
+        onBooked?.();
+      } catch (err) {
+        showMessage?.(err.response?.data?.message || 'Payment verification failed ❌', 'error');
+      } finally {
+        setPayLoading(false);
+      }
     } catch (err) {
-      showMessage?.(err.response?.data?.message || 'Failed to create order', 'error');
+      if (!err?.dismissed) showMessage?.(err.response?.data?.message || err.message || 'Failed to create order', 'error');
       setPayLoading(false);
     }
   };

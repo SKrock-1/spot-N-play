@@ -9,17 +9,7 @@ import TeamRegistrationModal from '../components/events/TeamRegistrationModal.js
 import { SPORT_EMOJI, eventLabel, formatEventDate, formatEventTime } from '../components/events/eventConstants.js';
 import { EVENT_STYLES, EVENT_DETAIL_STYLES } from '../components/events/eventStyles.js';
 import SEO from '../components/SEO';
-
-const loadRazorpayScript = () =>
-  new Promise((resolve) => {
-    if (document.getElementById('razorpay-script')) return resolve(true);
-    const s = document.createElement('script');
-    s.id = 'razorpay-script';
-    s.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    s.onload = () => resolve(true);
-    s.onerror = () => resolve(false);
-    document.body.appendChild(s);
-  });
+import { openCheckout } from '../utils/checkout';
 
 const SubEventDetailPage = () => {
   const { id, subId } = useParams();
@@ -116,57 +106,41 @@ const SubEventDetailPage = () => {
 
   const handlePay = async (extra = {}) => {
     setActionLoading(true);
-    const scriptLoaded = await loadRazorpayScript();
-    if (!scriptLoaded) {
-      flash('Razorpay failed to load. Check your connection.', 'error');
-      setActionLoading(false);
-      return;
-    }
 
     try {
       const { data } = await API.post(`/events/${id}/subevents/${subId}/pay/order`, { quantity, ...extra });
 
-      const options = {
-        key: data.keyId,
-        amount: data.amount * 100,
-        currency: data.currency,
+      const paid = await openCheckout(data, {
+        amount: data.amount,
         name: 'spotNplay',
         description: `${data.event.title} — ${data.subEvent.title}`,
-        order_id: data.orderId,
-        handler: async (response) => {
-          try {
-            await API.post(`/events/${id}/subevents/${subId}/pay/verify`, {
-              razorpayOrderId: response.razorpay_order_id,
-              razorpayPaymentId: response.razorpay_payment_id,
-              razorpaySignature: response.razorpay_signature,
-              quantity,
-              ...extra,
-            });
-            flash('Payment successful — you booked your spot 🎉');
-            fetchEvent();
-          } catch (err) {
-            flash(err.response?.data?.message || 'Payment verification failed', 'error');
-          } finally {
-            setActionLoading(false);
-          }
-        },
-        prefill: { name: user?.name, email: user?.email, contact: user?.phone },
-        theme: { color: '#4ade80' },
-        modal: {
-          ondismiss: () => {
-            flash('Payment cancelled', 'error');
-            setActionLoading(false);
-          },
-        },
-      };
+        user,
+        themeColor: '#4ade80',
+      });
 
-      const rzp = new window.Razorpay(options);
-      rzp.open();
+      try {
+        await API.post(`/events/${id}/subevents/${subId}/pay/verify`, {
+          provider: paid.provider,
+          orderId: paid.orderId,
+          paymentId: paid.paymentId,
+          signature: paid.signature,
+          quantity,
+          ...extra,
+        });
+        flash('Payment successful — you booked your spot 🎉');
+        fetchEvent();
+      } catch (err) {
+        flash(err.response?.data?.message || 'Payment verification failed', 'error');
+      } finally {
+        setActionLoading(false);
+      }
     } catch (err) {
-      if (err.response?.data?.code === 'EMAIL_NOT_VERIFIED') {
+      if (err?.dismissed) {
+        flash('Payment cancelled', 'error');
+      } else if (err.response?.data?.code === 'EMAIL_NOT_VERIFIED') {
         flash('Please verify your email first — head to your profile to verify, then come back and pay.', 'error');
       } else {
-        flash(err.response?.data?.message || 'Failed to start payment', 'error');
+        flash(err.response?.data?.message || err.message || 'Failed to start payment', 'error');
       }
       setActionLoading(false);
     }
