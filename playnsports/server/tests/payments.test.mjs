@@ -143,6 +143,25 @@ test('sandbox Cashfree failure never falls back to live Razorpay', async () => {
   }
 });
 
+test('Cashfree is the default when PAYMENT_PROVIDER is not set', async () => {
+  delete process.env.PAYMENT_PROVIDER;
+  assert.equal(payments.activeProviderName(), 'cashfree');
+  assert.equal((await payments.createOrder({ amountPaise: 1000, customer })).provider, 'cashfree');
+});
+
+test('live site without Cashfree keys yet keeps using live Razorpay', async (t) => {
+  const { getRazorpay } = await import('../utils/razorpay.js');
+  const saved = { ...process.env };
+  const api = Object.getPrototypeOf(getRazorpay().api);
+  const realPost = api.post;
+  t.after(() => { Object.assign(process.env, saved); api.post = realPost; });
+  delete process.env.PAYMENT_PROVIDER;
+  delete process.env.CASHFREE_APP_ID;
+  process.env.CASHFREE_ENV = 'production';
+  api.post = async ({ data }) => ({ id: 'order_1', status: 'created', ...data });
+  assert.equal((await payments.createOrder({ amountPaise: 1000, customer })).provider, 'razorpay');
+});
+
 test('Razorpay verify is rejected without a signature', async () => {
   const r = await run(verifyFitcoinPayment, { razorpayOrderId: 'order_1', razorpayPaymentId: 'pay_1', amount: 99999 });
   assert.equal(r.status, 400);

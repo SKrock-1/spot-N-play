@@ -9,13 +9,13 @@ import { gatewayError } from './http.js';
 // `payments.refund` and never import a provider directly. Which provider is
 // live is a deployment decision (`PAYMENT_PROVIDER`), not a code change.
 //
-// Razorpay remains the default so an existing deployment keeps working until
-// the Cashfree keys are added and the env flag is flipped.
+// Cashfree is the default. Razorpay is the fallback, so a live deployment
+// without Cashfree keys yet keeps taking payments through Razorpay.
 
 const PROVIDERS = { razorpay, cashfree, zoho };
 
 export const activeProviderName = () =>
-  String(process.env.PAYMENT_PROVIDER || 'razorpay').toLowerCase();
+  String(process.env.PAYMENT_PROVIDER || 'cashfree').toLowerCase();
 
 export const providerNames = () => Object.keys(PROVIDERS);
 
